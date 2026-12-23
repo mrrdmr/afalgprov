@@ -45,14 +45,15 @@
 #define SPACC_SAFE_SGL_CHUNK_BYTES  ((SPACC_MAX_SG_ENTS - 1U) * SPACC_PAGE_SIZE)
 #define SPACC_MIN_TAIL_HW_BYTES     2048U
 
-/* Tuned AF_ALG offload thresholds for Cortex-A9 + SPACC */
-#define SPACC_HW_THRESHOLD          16384U
+/* Empirically tuned AF_ALG offload thresholds for Cortex-A9 + SPACC */
+#define SPACC_HW_THRESHOLD          49152U
 #define AFALG_SEND_CHUNK            SPACC_SAFE_SGL_CHUNK_BYTES
 
 #define AFALG_GCM_MIN_HW_BYTES      16384U
 #define AFALG_GCM_L2_OPTIMAL_MAX    (1024U * 1024U + 64U)
 #define AFALG_GCM_SKB_OVERHEAD      (24U * 1024U)
 #define AFALG_GCM_FALLBACK_WMEM     212992U
+#define AFALG_GCM_DEFAULT_DRIVER    "gcm_base(ctr-aes-ls1024a-spacc,ghash-ce)"
 
 #define AES_BLOCK_SZ                16U
 #define AES_IV_SZ                   16U
@@ -63,7 +64,32 @@
 #define AFALG_PROV_PARAM_HW_THRESHOLD "hw-threshold"
 
 typedef struct {
+    uint64_t hw_ctr_calls;
+    uint64_t hw_ctr_bytes;
+    uint64_t sw_ctr_calls;
+    uint64_t sw_ctr_bytes;
+    uint64_t hw_gcm_calls;
+    uint64_t hw_gcm_bytes;
+    uint64_t sw_gcm_calls;
+    uint64_t sw_gcm_bytes;
+    uint64_t fb_threshold;
+    uint64_t fb_payload_limit;
+    uint64_t fb_iv_unsup;
+    uint64_t fb_tls;
+    uint64_t fb_no_tag;
+    uint64_t fb_sock_err;
+    uint64_t fb_hw_err;
+} AFALG_STATS;
+
+static inline void afalg_stat_add(uint64_t *p, uint64_t v)
+{
+    __atomic_fetch_add(p, v, __ATOMIC_RELAXED);
+}
+
+typedef struct {
     OSSL_LIB_CTX *libctx;
+    AFALG_STATS stats;
+    const char *gcm_driver;
     size_t hw_threshold;
     size_t gcm_min_hw_bytes;
     size_t ctr_send_chunk;
@@ -167,8 +193,16 @@ static int afalg_open_op_socket(const char *alg_type,
 
     if (sock_buf_req > 0) {
         int buf_req = sock_buf_req;
-        (void)setsockopt(opfd, SOL_SOCKET, SO_SNDBUF, &buf_req, sizeof(buf_req));
-        (void)setsockopt(opfd, SOL_SOCKET, SO_RCVBUF, &buf_req, sizeof(buf_req));
+        if (setsockopt(opfd, SOL_SOCKET, SO_SNDBUF, &buf_req, sizeof(buf_req)) < 0 &&
+            getenv("AFALG_DEBUG") != NULL) {
+            fprintf(stderr, "afalg: SO_SNDBUF(%d) failed: %s\n",
+                    buf_req, strerror(errno));
+        }
+        if (setsockopt(opfd, SOL_SOCKET, SO_RCVBUF, &buf_req, sizeof(buf_req)) < 0 &&
+            getenv("AFALG_DEBUG") != NULL) {
+            fprintf(stderr, "afalg: SO_RCVBUF(%d) failed: %s\n",
+                    buf_req, strerror(errno));
+        }
     }
 
     *out_tfmfd = tfmfd;
@@ -204,6 +238,7 @@ typedef struct {
 typedef struct {
     const AFALG_CIPHER_INFO *info;
     OSSL_LIB_CTX *libctx;
+    AFALG_STATS *stats;
     size_t hw_threshold;
     size_t send_chunk;
     int sock_buf_req;
@@ -396,7 +431,12 @@ static int afalg_hw_direct_sendmsg(AFALG_CTX *ctx,
 
         iov.iov_base = (void *)(in + processed);
         iov.iov_len = chunk;
-        memcpy(alg_iv->iv, ctx->iv, iv_len);
+        if (processed == 0) {
+            memcpy(alg_iv->iv, ctx->iv, iv_len);
+        } else {
+            msg.msg_control = NULL;
+            msg.msg_controllen = 0;
+        }
 
         for (;;) {
             sent = sendmsg(ctx->opfd, &msg, 0);
@@ -452,6 +492,7 @@ static AFALG_CTX *afalg_newctx_common(void *provctx, const AFALG_CIPHER_INFO *in
 
     ctx->info = info;
     ctx->libctx = pctx->libctx;
+    ctx->stats = &pctx->stats;
     ctx->hw_threshold = pctx->hw_threshold;
     ctx->send_chunk = pctx->ctr_send_chunk;
     ctx->sock_buf_req = pctx->sock_buf_req;
@@ -510,6 +551,7 @@ static void *afalg_dupctx(void *vctx)
 
     dst->info = src->info;
     dst->libctx = src->libctx;
+    dst->stats = src->stats;
     dst->hw_threshold = src->hw_threshold;
     dst->send_chunk = src->send_chunk;
     dst->sock_buf_req = src->sock_buf_req;
@@ -667,6 +709,9 @@ static int afalg_process_sw(AFALG_CTX *ctx,
     ctx->sw_block_rem = (ctx->sw_block_rem + (inl % AES_BLOCK_SZ)) % AES_BLOCK_SZ;
     ctx->sw_iv_dirty = 1;
 
+    afalg_stat_add(&ctx->stats->sw_ctr_calls, 1);
+    afalg_stat_add(&ctx->stats->sw_ctr_bytes, total_out);
+
     *outl = total_out;
     return 1;
 }
@@ -682,14 +727,19 @@ static int afalg_process_hw(AFALG_CTX *ctx,
     if (outsize < len)
         return 0;
 
-    if (!afalg_ensure_hw(ctx))
+    if (!afalg_ensure_hw(ctx)) {
+        afalg_stat_add(&ctx->stats->fb_sock_err, 1);
         return afalg_process_sw(ctx, out, outl, outsize, in, len);
+    }
 
     if (afalg_hw_direct_sendmsg(ctx, out, in, len, &hw_done, &inplace_corrupted)) {
+        afalg_stat_add(&ctx->stats->hw_ctr_calls, 1);
+        afalg_stat_add(&ctx->stats->hw_ctr_bytes, hw_done);
         *outl = hw_done;
         return 1;
     }
 
+    afalg_stat_add(&ctx->stats->fb_hw_err, 1);
     afalg_reset_hw_descriptors(ctx);
 
     if (inplace_corrupted)
@@ -772,8 +822,10 @@ static int afalg_update(void *vctx,
         return 0;
     }
 
-    if (inl < ctx->hw_threshold)
+    if (inl < ctx->hw_threshold) {
+        afalg_stat_add(&ctx->stats->fb_threshold, 1);
         return afalg_process_sw(ctx, out, outl, outsize, in, inl);
+    }
 
     if (ctx->sw_iv_dirty) {
         if (!afalg_sync_iv_from_sw(ctx))
@@ -802,8 +854,10 @@ static int afalg_update(void *vctx,
         }
     }
 
-    if (hw_len < ctx->hw_threshold)
+    if (hw_len < ctx->hw_threshold) {
+        afalg_stat_add(&ctx->stats->fb_threshold, 1);
         return afalg_process_sw(ctx, out, outl, outsize, in, inl);
+    }
 
     if (prefix_sw_len == 0 && tail_len == 0)
         return afalg_process_hw(ctx, out, outl, outsize, in, hw_len);
@@ -1047,6 +1101,8 @@ typedef struct {
 typedef struct {
     const AFALG_GCM_INFO *info;
     OSSL_LIB_CTX *libctx;
+    AFALG_STATS *stats;
+    const char *gcm_driver;
 
     int tfmfd;
     int opfd;
@@ -1065,14 +1121,7 @@ typedef struct {
     uint8_t *aad_sink;
     size_t aad_sink_cap;
 
-    /* Deferred ciphertext pointer/buffer when decrypting before tag is set */
-    const uint8_t *dec_ptr;
-    int dec_owned;
-    uint8_t *dec_buf;
-    size_t dec_len;
-    size_t dec_cap;
-
-    /* Reusable scratch buffer for verified decrypt staging */
+    /* Reusable scratch buffer for verified decrypt in-place staging */
     uint8_t *stage_buf;
     size_t stage_cap;
 
@@ -1083,6 +1132,7 @@ typedef struct {
     size_t sw_iv_len;
     int sw_enc;
     int force_sw;
+    int hw_done;
 
     int enc;
     int key_set;
@@ -1150,15 +1200,6 @@ static int afalg_gcm_reserve_buf(uint8_t **buf, size_t *cap, size_t need)
     return 1;
 }
 
-static void afalg_gcm_clear_deferred(AFALG_GCM_CTX *ctx, size_t len)
-{
-    if (ctx->dec_owned && ctx->dec_buf != NULL && len > 0)
-        OPENSSL_cleanse(ctx->dec_buf, len);
-    ctx->dec_ptr = NULL;
-    ctx->dec_owned = 0;
-    ctx->dec_len = 0;
-}
-
 static void afalg_gcm_reset_hw(AFALG_GCM_CTX *ctx)
 {
     if (ctx->opfd >= 0) {
@@ -1182,7 +1223,7 @@ static int afalg_gcm_ensure_hw(AFALG_GCM_CTX *ctx)
     afalg_gcm_reset_hw(ctx);
 
     return afalg_open_op_socket("aead",
-                                "gcm(aes)",
+                                ctx->gcm_driver,
                                 ctx->key,
                                 ctx->info->key_len,
                                 1,
@@ -1193,11 +1234,11 @@ static int afalg_gcm_ensure_hw(AFALG_GCM_CTX *ctx)
 }
 
 static int afalg_gcm_feed_sw(EVP_CIPHER_CTX *sw_ctx,
-                             unsigned char *out, int *outl,
+                             unsigned char *out, size_t *outl,
                              const unsigned char *in, size_t inl)
 {
     size_t offset = 0;
-    int total = 0;
+    size_t total = 0;
 
     if (outl != NULL)
         *outl = 0;
@@ -1217,7 +1258,7 @@ static int afalg_gcm_feed_sw(EVP_CIPHER_CTX *sw_ctx,
                               in + offset, (int)step) || step_out < 0)
             return 0;
 
-        total += step_out;
+        total += (size_t)step_out;
         offset += step;
     }
 
@@ -1331,7 +1372,7 @@ static int afalg_gcm_sw_update(AFALG_GCM_CTX *ctx,
                                unsigned char *out, size_t *outl, size_t outsize,
                                const unsigned char *in, size_t inl)
 {
-    int step_outl = 0;
+    size_t step_outl = 0;
 
     if (out != NULL)
         ctx->force_sw = 1;
@@ -1355,7 +1396,10 @@ static int afalg_gcm_sw_update(AFALG_GCM_CTX *ctx,
     if (!afalg_gcm_feed_sw(ctx->sw_ctx, out, &step_outl, in, inl))
         return 0;
 
-    *outl = (size_t)step_outl;
+    afalg_stat_add(&ctx->stats->sw_gcm_calls, 1);
+    afalg_stat_add(&ctx->stats->sw_gcm_bytes, step_outl);
+
+    *outl = step_outl;
     return 1;
 }
 
@@ -1442,6 +1486,7 @@ static int afalg_gcm_hw_oneshot(AFALG_GCM_CTX *ctx,
     struct iovec in_iov[3];
     struct iovec out_iov[3];
     uint8_t aad_stack_discard[64];
+    unsigned char *hw_dst = out;
     size_t in_iovcnt = 0;
     size_t out_iovcnt = 0;
     size_t total_in = 0;
@@ -1456,6 +1501,12 @@ static int afalg_gcm_hw_oneshot(AFALG_GCM_CTX *ctx,
         return 0;
     if (total_cmsg_len > ctx->cbuf_len)
         return 0;
+
+    if (!ctx->enc && in == out) {
+        if (!afalg_gcm_reserve_buf(&ctx->stage_buf, &ctx->stage_cap, len))
+            return 0;
+        hw_dst = ctx->stage_buf;
+    }
 
     if (ctx->aad_len > 0) {
         in_iov[in_iovcnt].iov_base = (void *)afalg_gcm_get_aad_ptr(ctx);
@@ -1476,7 +1527,7 @@ static int afalg_gcm_hw_oneshot(AFALG_GCM_CTX *ctx,
     }
 
     if (!afalg_gcm_prepare_out_iov(ctx, out_iov, aad_stack_discard,
-                                   out, len, ctx->enc,
+                                   hw_dst, len, ctx->enc,
                                    &out_iovcnt, &total_out))
         return 0;
 
@@ -1509,6 +1560,9 @@ static int afalg_gcm_hw_oneshot(AFALG_GCM_CTX *ctx,
     if ((size_t)recvd != total_out)
         return 0;
 
+    if (hw_dst != out)
+        memcpy(out, hw_dst, len);
+
     if (ctx->enc)
         ctx->tag_set = 1;
 
@@ -1530,6 +1584,8 @@ static AFALG_GCM_CTX *afalg_gcm_newctx_common(void *provctx,
 
     ctx->info = info;
     ctx->libctx = pctx->libctx;
+    ctx->stats = &pctx->stats;
+    ctx->gcm_driver = pctx->gcm_driver;
     ctx->tfmfd = -1;
     ctx->opfd = -1;
     ctx->iv_len = GCM_IV_SZ;
@@ -1571,11 +1627,6 @@ static void afalg_gcm_freectx(void *vctx)
         OPENSSL_free(ctx->aad_buf);
     if (ctx->aad_sink != NULL)
         OPENSSL_free(ctx->aad_sink);
-    if (ctx->dec_buf != NULL) {
-        if (ctx->dec_owned && ctx->dec_len > 0)
-            OPENSSL_cleanse(ctx->dec_buf, ctx->dec_len);
-        OPENSSL_free(ctx->dec_buf);
-    }
     if (ctx->stage_buf != NULL && ctx->stage_cap > 0)
         OPENSSL_cleanse(ctx->stage_buf, ctx->stage_cap);
     if (ctx->stage_buf != NULL)
@@ -1601,6 +1652,8 @@ static void *afalg_gcm_dupctx(void *vctx)
 
     dst->info = src->info;
     dst->libctx = src->libctx;
+    dst->stats = src->stats;
+    dst->gcm_driver = src->gcm_driver;
     dst->tfmfd = -1;
     dst->opfd = -1;
     dst->min_hw_bytes = src->min_hw_bytes;
@@ -1612,6 +1665,7 @@ static void *afalg_gcm_dupctx(void *vctx)
     dst->sw_iv_len = src->sw_iv_len;
     dst->sw_enc = src->sw_enc;
     dst->force_sw = src->force_sw;
+    dst->hw_done = src->hw_done;
     dst->enc = src->enc;
     dst->key_set = src->key_set;
     dst->iv_set = src->iv_set;
@@ -1643,22 +1697,6 @@ static void *afalg_gcm_dupctx(void *vctx)
             dst->aad_cap = src->aad_len;
         }
         dst->aad_len = src->aad_len;
-    }
-
-    if (src->dec_len > 0) {
-        const uint8_t *src_ct = src->dec_owned ? src->dec_buf : src->dec_ptr;
-        if (src_ct != NULL) {
-            dst->dec_buf = OPENSSL_malloc(src->dec_len);
-            if (dst->dec_buf == NULL) {
-                afalg_gcm_freectx(dst);
-                return NULL;
-            }
-            memcpy(dst->dec_buf, src_ct, src->dec_len);
-            dst->dec_cap = src->dec_len;
-            dst->dec_len = src->dec_len;
-            dst->dec_owned = 1;
-            dst->dec_ptr = NULL;
-        }
     }
 
     if (src->sw_cipher != NULL) {
@@ -1698,11 +1736,9 @@ static int afalg_gcm_init_common(void *vctx,
     ctx->tag_set = 0;
     ctx->tag_len = GCM_TAG_SZ;
     ctx->aad_len = 0;
-    ctx->dec_ptr = NULL;
-    ctx->dec_owned = 0;
-    ctx->dec_len = 0;
     ctx->sw_inited = 0;
     ctx->force_sw = 0;
+    ctx->hw_done = 0;
     ctx->tls_aad_len = (size_t)-1;
     ctx->tls_aad_pad = 0;
 
@@ -1765,6 +1801,8 @@ static int afalg_gcm_update(void *vctx,
         return 0;
 
     if (out == NULL) {
+        if (ctx->hw_done)
+            return 0;
         if (inl > 0) {
             size_t total_aad;
 
@@ -1804,51 +1842,47 @@ static int afalg_gcm_update(void *vctx,
         return 0;
     }
 
-    /* When decrypting before SET_TAG is called, avoid copying on a single
-     * DecryptUpdate by keeping a pointer to `in`; promote to `dec_buf` only if
-     * additional chunks arrive before final(). */
+    if (ctx->hw_done) {
+        ERR_raise(ERR_LIB_PROV, ERR_R_SHOULD_NOT_HAVE_BEEN_CALLED);
+        return 0;
+    }
+
     if (!ctx->enc && !ctx->tag_set && ctx->tls_aad_len == (size_t)-1) {
-        if (ctx->dec_len > SIZE_MAX - inl)
-            return 0;
-
-        if (ctx->dec_len == 0) {
-            ctx->dec_ptr = in;
-            ctx->dec_owned = 0;
-            ctx->dec_len = inl;
-            *outl = 0;
-            return 1;
-        }
-
-        if (!ctx->dec_owned) {
-            if (!afalg_gcm_reserve_buf(&ctx->dec_buf, &ctx->dec_cap, ctx->dec_len + inl))
-                return 0;
-            if (ctx->dec_ptr != NULL && ctx->dec_len > 0)
-                memcpy(ctx->dec_buf, ctx->dec_ptr, ctx->dec_len);
-            ctx->dec_owned = 1;
-            ctx->dec_ptr = NULL;
-        } else {
-            if (!afalg_gcm_reserve_buf(&ctx->dec_buf, &ctx->dec_cap, ctx->dec_len + inl))
-                return 0;
-        }
-
-        memcpy(ctx->dec_buf + ctx->dec_len, in, inl);
-        ctx->dec_len += inl;
-        *outl = 0;
-        return 1;
-    }
-
-    if (ctx->force_sw ||
-        ctx->iv_len != GCM_IV_SZ ||
-        inl < ctx->min_hw_bytes ||
-        !afalg_gcm_fits_hw_payload(ctx, inl)) {
+        afalg_stat_add(&ctx->stats->fb_no_tag, 1);
         return afalg_gcm_sw_update(ctx, out, outl, outsize, in, inl);
     }
 
-    if (!afalg_gcm_ensure_hw(ctx))
+    if (ctx->force_sw) {
+        if (ctx->tls_aad_len != (size_t)-1)
+            afalg_stat_add(&ctx->stats->fb_tls, 1);
         return afalg_gcm_sw_update(ctx, out, outl, outsize, in, inl);
+    }
+
+    if (ctx->iv_len != GCM_IV_SZ) {
+        afalg_stat_add(&ctx->stats->fb_iv_unsup, 1);
+        return afalg_gcm_sw_update(ctx, out, outl, outsize, in, inl);
+    }
+
+    if (inl < ctx->min_hw_bytes) {
+        afalg_stat_add(&ctx->stats->fb_threshold, 1);
+        return afalg_gcm_sw_update(ctx, out, outl, outsize, in, inl);
+    }
+
+    if (!afalg_gcm_fits_hw_payload(ctx, inl)) {
+        afalg_stat_add(&ctx->stats->fb_payload_limit, 1);
+        return afalg_gcm_sw_update(ctx, out, outl, outsize, in, inl);
+    }
+
+    if (!afalg_gcm_ensure_hw(ctx)) {
+        afalg_stat_add(&ctx->stats->fb_sock_err, 1);
+        return afalg_gcm_sw_update(ctx, out, outl, outsize, in, inl);
+    }
 
     hw_rc = afalg_gcm_hw_oneshot(ctx, out, in, inl);
     if (hw_rc == 1) {
+        ctx->hw_done = 1;
+        afalg_stat_add(&ctx->stats->hw_gcm_calls, 1);
+        afalg_stat_add(&ctx->stats->hw_gcm_bytes, inl);
         *outl = inl;
         return 1;
     }
@@ -1856,89 +1890,9 @@ static int afalg_gcm_update(void *vctx,
     if (hw_rc < 0)
         return 0;
 
+    afalg_stat_add(&ctx->stats->fb_hw_err, 1);
     afalg_gcm_reset_hw(ctx);
     return afalg_gcm_sw_update(ctx, out, outl, outsize, in, inl);
-}
-
-static int afalg_gcm_verify_and_decrypt_deferred(AFALG_GCM_CTX *ctx,
-                                                 unsigned char *out,
-                                                 size_t *outl,
-                                                 size_t outsize)
-{
-    size_t ct_len = ctx->dec_len;
-    const uint8_t *src_ct = ctx->dec_owned ? ctx->dec_buf : ctx->dec_ptr;
-    int sw_upd_int = 0;
-    size_t sw_upd_len = 0;
-    size_t sw_fin_len = 0;
-
-    if (ct_len == 0) {
-        afalg_gcm_clear_deferred(ctx, 0);
-        *outl = 0;
-        return 1;
-    }
-
-    if (out == NULL || src_ct == NULL)
-        return 0;
-
-    if (outsize < ct_len) {
-        ERR_raise(ERR_LIB_PROV, PROV_R_OUTPUT_BUFFER_TOO_SMALL);
-        return 0;
-    }
-
-    if (!afalg_gcm_reserve_buf(&ctx->stage_buf, &ctx->stage_cap, ct_len))
-        return 0;
-
-    if (!ctx->force_sw &&
-        ctx->iv_len == GCM_IV_SZ &&
-        ct_len >= ctx->min_hw_bytes &&
-        afalg_gcm_fits_hw_payload(ctx, ct_len) &&
-        afalg_gcm_ensure_hw(ctx)) {
-        int hw_rc = afalg_gcm_hw_oneshot(ctx, ctx->stage_buf, src_ct, ct_len);
-        if (hw_rc == 1) {
-            memcpy(out, ctx->stage_buf, ct_len);
-            afalg_gcm_clear_deferred(ctx, ct_len);
-            *outl = ct_len;
-            return 1;
-        }
-        if (hw_rc < 0) {
-            /* Bad tag: leave caller `out` untouched */
-            OPENSSL_cleanse(ctx->stage_buf, ct_len);
-            afalg_gcm_clear_deferred(ctx, ct_len);
-            return 0;
-        }
-        afalg_gcm_reset_hw(ctx);
-    }
-
-    if (!afalg_gcm_ensure_sw(ctx)) {
-        OPENSSL_cleanse(ctx->stage_buf, ct_len);
-        return 0;
-    }
-
-    if (!afalg_gcm_feed_sw(ctx->sw_ctx, ctx->stage_buf, &sw_upd_int,
-                           src_ct, ct_len)) {
-        OPENSSL_cleanse(ctx->stage_buf, ct_len);
-        return 0;
-    }
-    sw_upd_len = (size_t)sw_upd_int;
-
-    if (!EVP_CIPHER_CTX_ctrl(ctx->sw_ctx, EVP_CTRL_AEAD_SET_TAG,
-                             (int)ctx->tag_len, ctx->tag)) {
-        OPENSSL_cleanse(ctx->stage_buf, ct_len);
-        return 0;
-    }
-
-    if (!afalg_gcm_sw_final_call(ctx->sw_ctx, ctx->stage_buf + sw_upd_len,
-                                 ct_len - sw_upd_len, &sw_fin_len)) {
-        /* Bad tag: leave caller `out` untouched */
-        OPENSSL_cleanse(ctx->stage_buf, ct_len);
-        afalg_gcm_clear_deferred(ctx, ct_len);
-        return 0;
-    }
-
-    memcpy(out, ctx->stage_buf, sw_upd_len + sw_fin_len);
-    afalg_gcm_clear_deferred(ctx, ct_len);
-    *outl = sw_upd_len + sw_fin_len;
-    return 1;
 }
 
 static int afalg_gcm_final(void *vctx,
@@ -1949,12 +1903,6 @@ static int afalg_gcm_final(void *vctx,
 
     if (ctx == NULL || outl == NULL || !ctx->key_set || !ctx->iv_set)
         return 0;
-
-    if (!ctx->enc && ctx->dec_len > 0 && ctx->tls_aad_len == (size_t)-1) {
-        if (!ctx->tag_set)
-            return 0;
-        return afalg_gcm_verify_and_decrypt_deferred(ctx, out, outl, outsize);
-    }
 
     if (ctx->force_sw || (ctx->sw_ctx != NULL && ctx->sw_inited)) {
         if (!ctx->enc && !ctx->tag_set && ctx->tls_aad_len == (size_t)-1)
@@ -1981,7 +1929,6 @@ static int afalg_gcm_final(void *vctx,
     if (!ctx->enc) {
         if (!ctx->tag_set)
             return 0;
-        afalg_gcm_clear_deferred(ctx, 0);
         *outl = 0;
         return 1;
     }
@@ -2343,6 +2290,29 @@ static void afalg_teardown(void *provctx)
 {
     AFALG_PROV_CTX *pctx = (AFALG_PROV_CTX *)provctx;
     if (pctx != NULL) {
+        if (getenv("AFALG_DEBUG") != NULL) {
+            const AFALG_STATS *st = &pctx->stats;
+            fprintf(stderr,
+                    "afalgprov stats: CTR hw=%llu(%lluB) sw=%llu(%lluB) | "
+                    "GCM[%s] hw=%llu(%lluB) sw=%llu(%lluB) | "
+                    "fb(thresh=%llu limit=%llu iv=%llu tls=%llu notag=%llu sock=%llu hw=%llu)\n",
+                    (unsigned long long)st->hw_ctr_calls,
+                    (unsigned long long)st->hw_ctr_bytes,
+                    (unsigned long long)st->sw_ctr_calls,
+                    (unsigned long long)st->sw_ctr_bytes,
+                    pctx->gcm_driver,
+                    (unsigned long long)st->hw_gcm_calls,
+                    (unsigned long long)st->hw_gcm_bytes,
+                    (unsigned long long)st->sw_gcm_calls,
+                    (unsigned long long)st->sw_gcm_bytes,
+                    (unsigned long long)st->fb_threshold,
+                    (unsigned long long)st->fb_payload_limit,
+                    (unsigned long long)st->fb_iv_unsup,
+                    (unsigned long long)st->fb_tls,
+                    (unsigned long long)st->fb_no_tag,
+                    (unsigned long long)st->fb_sock_err,
+                    (unsigned long long)st->fb_hw_err);
+        }
         if (pctx->libctx != NULL)
             OSSL_LIB_CTX_free(pctx->libctx);
         OPENSSL_free(pctx);
@@ -2382,9 +2352,28 @@ int OSSL_provider_init(const OSSL_CORE_HANDLE *handle,
 
     pctx->hw_threshold = SPACC_HW_THRESHOLD;
     pctx->gcm_min_hw_bytes = AFALG_GCM_MIN_HW_BYTES;
+    pctx->gcm_driver = getenv("AFALG_GCM_DRIVER");
+    if (pctx->gcm_driver == NULL || pctx->gcm_driver[0] == '\0')
+        pctx->gcm_driver = AFALG_GCM_DEFAULT_DRIVER;
+
     afalg_detect_kernel_limits(&pctx->ctr_send_chunk,
                                &pctx->gcm_max_hw_payload,
                                &pctx->sock_buf_req);
+
+    {
+        const char *env_ctr = getenv("AFALG_CTR_THRESHOLD");
+        const char *env_gcm = getenv("AFALG_GCM_THRESHOLD");
+        if (env_ctr != NULL) {
+            unsigned long v = strtoul(env_ctr, NULL, 10);
+            if (v >= AES_BLOCK_SZ)
+                pctx->hw_threshold = (size_t)v;
+        }
+        if (env_gcm != NULL) {
+            unsigned long v = strtoul(env_gcm, NULL, 10);
+            if (v >= AES_BLOCK_SZ)
+                pctx->gcm_min_hw_bytes = (size_t)v;
+        }
+    }
 
     if (c_get_params != NULL) {
         char *thresh_str = NULL;
