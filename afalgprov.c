@@ -38,11 +38,12 @@
 #endif
 
 /* Driver hardware limits (ls1024a-spacc: 16 DDT entries -> max 15 SGL pages).
- * 57344 (14 * 4096) guarantees <= 15 pages even for unaligned user buffers. */
+ * 61440 (15 * 4096) matches SPACC_MAX_SG_ENTS; verify under dmesg for
+ * unaligned user buffers. */
 #define SPACC_MAX_DDT_ENTS          16U
 #define SPACC_MAX_SG_ENTS           (SPACC_MAX_DDT_ENTS - 1U)
 #define SPACC_PAGE_SIZE             4096U
-#define SPACC_SAFE_SGL_CHUNK_BYTES  ((SPACC_MAX_SG_ENTS - 1U) * SPACC_PAGE_SIZE)
+#define SPACC_SAFE_SGL_CHUNK_BYTES  (SPACC_MAX_SG_ENTS * SPACC_PAGE_SIZE)
 #define SPACC_MIN_TAIL_HW_BYTES     2048U
 
 /* Empirically tuned AF_ALG offload thresholds for Cortex-A9 + SPACC */
