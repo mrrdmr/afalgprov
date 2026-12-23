@@ -176,6 +176,10 @@ static int afalg_open_op_socket(const char *alg_type,
     return 1;
 
 err:
+    if (getenv("AFALG_DEBUG") != NULL) {
+        fprintf(stderr, "afalg_open_op_socket(%s, %s) failed: errno=%d (%s)\n",
+                alg_type, alg_name, errno, strerror(errno));
+    }
     if (opfd >= 0)
         close(opfd);
     if (tfmfd >= 0)
@@ -1863,10 +1867,9 @@ static int afalg_gcm_verify_and_decrypt_deferred(AFALG_GCM_CTX *ctx,
 {
     size_t ct_len = ctx->dec_len;
     const uint8_t *src_ct = ctx->dec_owned ? ctx->dec_buf : ctx->dec_ptr;
+    int sw_upd_int = 0;
     size_t sw_upd_len = 0;
     size_t sw_fin_len = 0;
-
-    (void)outsize;
 
     if (ct_len == 0) {
         afalg_gcm_clear_deferred(ctx, 0);
@@ -1876,6 +1879,11 @@ static int afalg_gcm_verify_and_decrypt_deferred(AFALG_GCM_CTX *ctx,
 
     if (out == NULL || src_ct == NULL)
         return 0;
+
+    if (outsize < ct_len) {
+        ERR_raise(ERR_LIB_PROV, PROV_R_OUTPUT_BUFFER_TOO_SMALL);
+        return 0;
+    }
 
     if (!afalg_gcm_reserve_buf(&ctx->stage_buf, &ctx->stage_cap, ct_len))
         return 0;
@@ -1906,11 +1914,12 @@ static int afalg_gcm_verify_and_decrypt_deferred(AFALG_GCM_CTX *ctx,
         return 0;
     }
 
-    if (!afalg_gcm_feed_sw(ctx->sw_ctx, ctx->stage_buf, (int *)&sw_upd_len,
+    if (!afalg_gcm_feed_sw(ctx->sw_ctx, ctx->stage_buf, &sw_upd_int,
                            src_ct, ct_len)) {
         OPENSSL_cleanse(ctx->stage_buf, ct_len);
         return 0;
     }
+    sw_upd_len = (size_t)sw_upd_int;
 
     if (!EVP_CIPHER_CTX_ctrl(ctx->sw_ctx, EVP_CTRL_AEAD_SET_TAG,
                              (int)ctx->tag_len, ctx->tag)) {
